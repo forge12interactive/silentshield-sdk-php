@@ -3,6 +3,24 @@
 All notable changes to `forge12interactive/silentshield-sdk`.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.4.1] — 2026-10-08
+
+### Fixed
+
+**`lastFailure()` meldet eine Abweisung des Dienstes jetzt als `bot`, nicht
+mehr als `http`.** `/v1/verify` antwortet einem abgewiesenen Besucher mit
+HTTP 403 **und** einem Urteil im Körper (`{"ok":false,"verdict":"suspicious",…}`).
+Das SDK hat jede Nicht-2xx-Antwort außer 429 als `FAILURE_HTTP` gemeldet — eine
+Integration suchte dann ein Transportproblem statt den Besucher anzusehen.
+Gemessen am 07.10.2026 bei einem OpenCart-Kunden: Der Dienst war erreichbar und
+hat ein Urteil gefällt, das SDK sagte `http`. Jetzt: 403 mit `verdict` im Körper
+→ `FAILURE_BOT`. 403 der Wächter (`domain_mismatch`, `api_key_inactive` …)
+tragen kein Urteil und bleiben `FAILURE_HTTP`, ebenso jeder andere Status.
+
+`verify()` selbst ändert sich nicht: es gibt weiter `false` zurück. Wer nur den
+Rückgabewert liest, merkt nichts; wer `lastFailure()` auswertet, sieht bei einer
+Abweisung `bot` statt `http`.
+
 ## [1.4.0] — 2026-09-23
 
 ### Fixed

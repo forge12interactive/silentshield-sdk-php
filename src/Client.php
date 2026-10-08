@@ -28,7 +28,7 @@ final class Client
     // 🔴 Sie ist die Voraussetzung dafuer, dass das Dashboard einem Kunden
     // sagen kann „Ihre Einbindung ist veraltet". Ohne sie sieht der Dienst nur
     // Anfragen, aber nie, WOMIT sie gestellt wurden.
-    public const VERSION = '1.4.0';
+    public const VERSION = '1.4.1';
 
     private const VERIFY_URL         = 'https://api.silentshield.io/v1/verify';
     private const REPORT_BLOCK_URL   = 'https://api.silentshield.io/api/v1/captcha/report-block';
@@ -64,7 +64,7 @@ final class Client
      * recommended handling of FAILURE_QUOTA_EXCEEDED.
      */
     public const FAILURE_NONE           = '';                // verify() returned true
-    public const FAILURE_BOT            = 'bot';             // answered, not human — the intended case
+    public const FAILURE_BOT            = 'bot';             // answered, not human (also a 403 that carries a verdict) — the intended case
     public const FAILURE_QUOTA_EXCEEDED = 'quota_exceeded';  // 429, monthly quota used up
     public const FAILURE_RATE_LIMITED   = 'rate_limited';    // 429, short-lived
     public const FAILURE_HTTP           = 'http';            // any other non-2xx
@@ -286,6 +286,22 @@ final class Client
      */
     private static function classifyErrorBody(int $status, string $body): string
     {
+        // A 403 that carries a VERDICT is the service answering "no", not an HTTP
+        // failure. /v1/verify answers a rejected visitor with 403 and a body like
+        // {"ok":false,"verdict":"suspicious","confidence":0.445,"reason_codes":[...]}
+        // (also {"verdict":"bot","error":"nonce not found"} when it never saw the
+        // submission). Reporting that as FAILURE_HTTP sent an integration looking
+        // for a transport problem instead of at the visitor (an OpenCart shop,
+        // 2026-10-07: "lastFailure() reports http"). The guards answer 403 too
+        // (domain_mismatch, api_key_inactive, ...) — those carry an "error" and NO
+        // verdict and stay FAILURE_HTTP.
+        if ($status === 403) {
+            $decoded = json_decode($body, true);
+            if (is_array($decoded) && isset($decoded['verdict']) && is_string($decoded['verdict'])) {
+                return self::FAILURE_BOT;
+            }
+        }
+
         if ($status !== 429) {
             return self::FAILURE_HTTP;
         }

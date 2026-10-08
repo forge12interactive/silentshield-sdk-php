@@ -128,6 +128,48 @@ check(
     $classify(500, '{"error":"boom"}')
 );
 
+// /v1/verify answers a rejected visitor with 403 AND a verdict. Measured on
+// 2026-10-07 (OpenCart checkout): 403, "suspicious", 0.445, NO_TYPING_PAUSES /
+// LINEAR_MOUSE_PATH. The SDK reported it as "http" - a transport problem -
+// instead of "the service said no".
+check(
+    '403 with a verdict is the service answering no, not an http failure',
+    Client::FAILURE_BOT,
+    $classify(403, '{"ok":false,"verdict":"suspicious","confidence":0.445,"reason_codes":["NO_TYPING_PAUSES","LINEAR_MOUSE_PATH"]}')
+);
+
+check(
+    '403 "nonce not found" (never saw the submission) carries verdict bot',
+    Client::FAILURE_BOT,
+    $classify(403, '{"ok":false,"verdict":"bot","error":"nonce not found","confidence":0}')
+);
+
+// The guards answer 403 too, but they carry an error and no verdict: those ARE
+// something the integration has to fix, not a visitor the service turned away.
+check(
+    '403 domain_mismatch (guard, no verdict) stays an http failure',
+    Client::FAILURE_HTTP,
+    $classify(403, '{"error":"domain_mismatch"}')
+);
+
+check(
+    '403 api_key_inactive (guard, no verdict) stays an http failure',
+    Client::FAILURE_HTTP,
+    $classify(403, '{"error":"api_key_inactive"}')
+);
+
+check(
+    '403 with an unreadable body stays an http failure',
+    Client::FAILURE_HTTP,
+    $classify(403, '<html>Forbidden</html>')
+);
+
+check(
+    '401 with a verdict-looking body is not reclassified (only 403 is)',
+    Client::FAILURE_HTTP,
+    $classify(401, '{"verdict":"bot"}')
+);
+
 check(
     '403 is a plain http failure, not a rate limit',
     Client::FAILURE_HTTP,
