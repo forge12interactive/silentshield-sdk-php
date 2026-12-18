@@ -53,9 +53,39 @@ final class Enforcer
      * direct_connection — without a trustworthy visitor address no spoof
      * verdict is computed, and declaring it would let the dashboard report a
      * spoof rule as in force. Sorted like FormatEnforcerID in the server.
+     *
+     * `user_agent`, `header` (SIL-2799): the managed request conditions are
+     * matched (matchApplies). `ip` is appended ONLY with trusted_proxies or
+     * direct_connection (SIL-2891, like the Go/Node SDKs): without them
+     * REMOTE_ADDR may be a proxy's, and an ip rule would hit every visitor
+     * behind it. `visitor_rate` is appended ONLY while the
+     * enforcer counts per visitor — with trusted_proxies or direct_connection
+     * and without disable_visitor_rate (see visitorRateCapable).
      */
     private const ENFORCER_KIND = 'sdk-php';
-    private const ENFORCER_CAPS = 'behaviors';
+    private const ENFORCER_CAPS = ['behaviors', 'header', 'user_agent'];
+
+    /** IPv4 /24 and IPv6 /64 — agentpolicy.IPv4/IPv6VisitorPrefixBits. */
+    private const IPV4_PREFIX_BITS = 24;
+    private const IPV6_PREFIX_BITS = 64;
+    /**
+     * Counter files per window directory (SIL-2881). Without APCu every new
+     * visitor bucket is one file; a flood of changing addresses (IPv6 /64
+     * rotation, wildcard ip_path rules) would otherwise pile up files without
+     * bound. At the limit a new bucket is not counted (fail-open, like
+     * goagent's LRU that forgets the oldest counter, DefaultMaxVisitorCounters).
+     */
+    private const MAX_COUNTER_FILES_PER_WINDOW = 20000;
+    /**
+     * ip_path counters of ONE visitor (rule + ip identity) per window
+     * (SIL-2956). Further new paths share one overflow counter of that visitor
+     * with the same limit — otherwise one address with changing paths fills
+     * MAX_COUNTER_FILES_PER_WINDOW (then nobody is counted any more) or the
+     * APCu cache.
+     */
+    private const MAX_PATHS_PER_VISITOR = 256;
+    /** Subdirectory of the cache dir that holds one directory per window. */
+    private const COUNTER_DIR = 'silentshield_counters';
 
     private string $apiKey;
     private string $policyUrl;
@@ -65,15 +95,39 @@ final class Enforcer
     private int $timeout;
     private bool $insecure;
     private string $cacheDir;
+    /** cache_dir was left to the default (a private directory under the system temp dir). */
+    private bool $defaultCacheDir;
+    /** null = not checked yet; memoised per instance. */
+    private ?bool $cacheDirUsable = null;
+    /** null = not checked yet, '' = unusable, else the counter root directory. */
+    private ?string $counterRoot = null;
     /** @var array<int,string> trusted_proxies as parsed CIDRs */
     private array $trustedProxies;
     private bool $directConnection;
+    /** Per-visitor throttling switched off by the operator (disable_visitor_rate). */
+    private bool $disableVisitorRate;
+    /** @var (callable():int)|null unix-seconds clock; tests inject one, default time() */
+    private $clock = null;
+    /** Block reports carry path + query string (SIL-602, opt-in). */
+    private bool $sendFullUri;
+    /** Gleiche Obergrenze wie Client::FULL_URI_MAX (Begründung dort). */
+    private const FULL_URI_MAX = 1024;
 
     /**
      * @param string               $apiKey Publishable, domain-bound site key.
      * @param array<string,mixed>  $opts   policy_url, keys_url, report_url, timeout,
      *                                     insecure, cache_dir, disable_block_reports,
-     *                                     trusted_proxies, direct_connection
+     *                                     trusted_proxies, direct_connection,
+     *                                     send_full_uri, disable_visitor_rate
+     *
+     * report_url (full URL of the telemetry endpoint): checked like the
+     * Client's report_block_url — https, plain http only for localhost,
+     * 127.0.0.1 and [::1]; anything else throws \InvalidArgumentException.
+     * Empty or unset: the default endpoint.
+     *
+     * send_full_uri (bool): block reports carry the path WITH its query string.
+     * Off by default (data minimisation); the service stores the query only if
+     * the key's "query capture" opt-in is on as well.
      *
      * trusted_proxies (CIDRs or IPs of YOUR reverse proxies): when REMOTE_ADDR
      * is one of them, X-Forwarded-For is read from the right and the first
@@ -83,19 +137,43 @@ final class Enforcer
      * tell a visitor's address from a proxy's and never calls a request spoof
      * (a spoof rule would otherwise block the genuine Googlebot behind every
      * proxy).
+     *
+     * Per-visitor throttling (SIL-2799, rules like "protect login": 10 POSTs per
+     * minute and IP) needs the same trustworthy visitor address, so it runs —
+     * and `visitor_rate` is declared to the server — only with trusted_proxies
+     * or direct_connection. Behind a proxy without trusted_proxies every
+     * visitor would share the proxy's counter and be throttled together.
+     * disable_visitor_rate (bool) switches it off explicitly; the server then
+     * does not serve such rules to this installation at all.
      */
     public function __construct(string $apiKey, array $opts = [])
     {
         $this->apiKey    = $apiKey;
-        $this->policyUrl = (string) ($opts['policy_url'] ?? self::POLICY_URL);
-        $this->keysUrl   = (string) ($opts['keys_url']   ?? self::KEYS_URL);
-        $this->reportUrl = (string) ($opts['report_url'] ?? self::TELEMETRY_URL);
+        // SIL-2568: die Adressprüfung lebt einmal, in Client. Wer nur Enforcer.php
+        // eingebunden hat, bekommt Client.php aus demselben Paketordner nachgeladen.
+        if (!\class_exists(Client::class)) {
+            require_once __DIR__ . '/Client.php';
+        }
+        $this->policyUrl = (string) ($opts['policy_url'] ?? Client::defaultEndpoint(self::POLICY_URL));
+        $this->keysUrl   = (string) ($opts['keys_url']   ?? Client::defaultEndpoint(self::KEYS_URL));
+        // SIL-2568: In der Sperrmeldung reist der Schlüssel mit — dieselbe Prüfung
+        // wie report_block_url im Client (https, http nur localhost); leer heißt Standard.
+        $this->reportUrl = Client::endpointOption($opts, 'report_url', self::TELEMETRY_URL);
         $this->timeout   = (int) ($opts['timeout']       ?? 5);
         $this->insecure  = (bool) ($opts['insecure']     ?? false);
-        $this->cacheDir  = rtrim((string) ($opts['cache_dir'] ?? sys_get_temp_dir()), '/\\');
+        // SIL-2881: Standard ist ein eigenes Verzeichnis (0700, eigener Besitzer)
+        // unter dem System-Temp, nicht mehr das gemeinsame /tmp selbst. Dort
+        // konnte ein Nachbar auf demselben Shared Hosting Symlinks unter den
+        // vorhersagbaren Dateinamen ablegen (das Schreiben folgte dem Link) oder
+        // ein Bündel samt Schlüsseln unterschieben, das aus dem Cache gelesen wird.
+        $explicitDir = (string) ($opts['cache_dir'] ?? '');
+        $this->defaultCacheDir = $explicitDir === '';
+        $this->cacheDir  = $this->defaultCacheDir ? self::defaultCacheDirPath() : rtrim($explicitDir, '/\\');
         // An all-garbage list counts as not configured: spoof stays off.
         $this->trustedProxies   = self::parseTrustedProxies($opts['trusted_proxies'] ?? []);
         $this->directConnection = !empty($opts['direct_connection']);
+        $this->sendFullUri      = ($opts['send_full_uri'] ?? false) === true;
+        $this->disableVisitorRate = !empty($opts['disable_visitor_rate']);
         // plan/65: report deny/throttle blocks to the telemetry endpoint so the
         // dashboard's "blocked bots" report has data. On by default (only blocks
         // are reported — a rare event); set disable_block_reports to silence it.
@@ -149,21 +227,60 @@ final class Enforcer
             return;
         }
         try {
-            $sighting = [
-                'ua'      => isset($server['HTTP_USER_AGENT']) ? (string) $server['HTTP_USER_AGENT'] : '',
-                'ip'      => isset($server['REMOTE_ADDR']) ? (string) $server['REMOTE_ADDR'] : '',
-                'path'    => $this->requestPath($server),
-                'method'  => isset($server['REQUEST_METHOD']) ? strtoupper((string) $server['REQUEST_METHOD']) : 'GET',
-                'outcome' => $status === 429 ? 'throttle' : 'deny',
-            ];
+            $sighting = $this->blockSighting($server, $status);
             $this->httpPost(
                 $this->reportUrl,
-                ['Content-Type: application/json', 'x-api-key: ' . $this->apiKey],
+                $this->reportHeaders(),
                 (string) json_encode(['sightings' => [$sighting]]),
             );
         } catch (\Throwable $e) {
             // best-effort
         }
+    }
+
+    /**
+     * The sighting a block report sends.
+     *
+     * SIL-1726: `ip` was always REMOTE_ADDR — behind nginx, Traefik or
+     * Cloudflare the proxy's address, even with trusted_proxies set. The service
+     * checks it against the agent's published ranges, so a genuine GPTBot you
+     * blocked showed up as spoofed. Now only an address the enforcer can vouch
+     * for (see reportedIp); without one the field is left out.
+     *
+     * @param array<string,mixed> $server
+     * @return array<string,string>
+     */
+    private function blockSighting(array $server, int $status): array
+    {
+        $sighting = [
+            'ua'      => isset($server['HTTP_USER_AGENT']) ? (string) $server['HTTP_USER_AGENT'] : '',
+            'path'    => $this->reportPath($server),
+            'method'  => isset($server['REQUEST_METHOD']) ? strtoupper((string) $server['REQUEST_METHOD']) : 'GET',
+            'outcome' => $status === 429 ? 'throttle' : 'deny',
+        ];
+        $ip = $this->reportedIp($server);
+        if ($ip !== '') {
+            $sighting['ip'] = $ip;
+        }
+        return $sighting;
+    }
+
+    /**
+     * The visitor address a block report carries, or ''. trusted_proxies →
+     * X-Forwarded-For from the right behind a trusted peer; direct_connection →
+     * REMOTE_ADDR; neither → none (REMOTE_ADDR may be a proxy). A chain of only
+     * our own proxies is no visitor address either.
+     *
+     * @param array<string,mixed> $server
+     */
+    private function reportedIp(array $server): string
+    {
+        [$ip, $trustworthy] = $this->visitorIp($server);
+        $ip = trim($ip);
+        if (!$trustworthy || $ip === '' || @inet_pton($ip) === false || $this->isTrustedProxy($ip)) {
+            return '';
+        }
+        return $ip;
     }
 
     /**
@@ -191,20 +308,47 @@ final class Enforcer
             $path   = $this->requestPath($server);
 
             [$slug, $category, $verified, $behaviors, $spoof] = $this->identify($ua, $bundle, $server);
-            $rule = $this->evaluate(\is_array($bundle['rules'] ?? null) ? $bundle['rules'] : [], $slug, $category, $verified, $path, $method, $behaviors, $spoof);
-            if ($rule === null) {
-                return null;
-            }
+            [$visitorIp, $trustworthy] = $this->visitorIp($server);
+            // SIL-2891: only a trustworthy address feeds ip rules (and is
+            // declared as `ip`) — without trusted_proxies/direct_connection
+            // REMOTE_ADDR may be a proxy's.
+            $facts = ['ip' => $trustworthy ? $visitorIp : '', 'ua' => $ua, 'server' => $server];
+            $d = $this->evaluateDecision(\is_array($bundle['rules'] ?? null) ? $bundle['rules'] : [], $slug, $category, $verified, $path, $method, $behaviors, $spoof, $facts);
+            $rule = $d['rule'];
 
-            $action = (string) ($rule['action'] ?? 'allow');
+            $action = $rule !== null ? (string) ($rule['action'] ?? 'allow') : 'allow';
             if ($action === 'deny') {
                 return ['action' => 'deny', 'status' => 403, 'retry_after' => 0];
             }
-            if ($action === 'throttle' && !empty($bundle['quota_enabled']) && !empty($rule['rate_limit'])) {
-                $key = $slug !== '' ? $slug : ($category !== '' ? 'cat:' . $category : 'any');
-                [$ok, $retry] = $this->throttleOk($key, $rule['rate_limit']);
-                if (!$ok) {
-                    return ['action' => 'throttle', 'status' => 429, 'retry_after' => $retry];
+            // SIL-2799 (wie goagent EnforceDecision): jede Drosselung je Besucher,
+            // die VOR der entscheidenden Regel griff, wird gezählt — eine spätere
+            // Sperre hat oben schon gewonnen. Nie im gemeinsamen Eimer, nicht an
+            // quota_enabled gebunden (der Server liefert solche Regeln nur hinter
+            // ihrem eigenen Flag und nur an Durchsetzer mit visitor_rate).
+            [$over, $retry] = $this->countVisitorThrottles($d['throttles'], $server, $path, $d['throttles'] !== [] ? self::visitorRuleIds($bundle['rules']) : []);
+            if ($over) {
+                return ['action' => 'throttle', 'status' => 429, 'retry_after' => $retry];
+            }
+            // SIL-2808: dasselbe Muster für die Drosselung je Agent (ohne Key):
+            // jede, die vor der entscheidenden Regel griff, zählt — an der
+            // Regel-Identität plus Agenten-Eimer, weiter nur mit quota_enabled.
+            if (!empty($bundle['quota_enabled']) && $d['agent_throttles'] !== []) {
+                $agentKey = $slug !== '' ? $slug : ($category !== '' ? 'cat:' . $category : 'any');
+                $ids      = self::visitorRuleIds($bundle['rules']);
+                $over     = false;
+                $maxRetry = 0;
+                foreach ($d['agent_throttles'] as [$index, $rl]) {
+                    if (!\is_array($rl) || (string) ($rl['key'] ?? '') !== '') {
+                        continue;
+                    }
+                    [$ok, $retry] = $this->throttleOk(($ids[$index] ?? 'i' . $index) . '|' . $agentKey, $rl);
+                    if (!$ok) {
+                        $over     = true;
+                        $maxRetry = max($maxRetry, $retry);
+                    }
+                }
+                if ($over) {
+                    return ['action' => 'throttle', 'status' => 429, 'retry_after' => $maxRetry];
                 }
             }
             return null;
@@ -218,6 +362,9 @@ final class Enforcer
     /** @return array<string,mixed>|null */
     private function loadBundle(): ?array
     {
+        if (!$this->cacheReady()) {
+            return null; // fail-open: kein privates Cache-Verzeichnis
+        }
         $bundleFile = $this->cacheDir . '/silentshield_policy_bundle.json';
         $cached     = $this->readCache($bundleFile, self::BUNDLE_TTL);
 
@@ -251,23 +398,65 @@ final class Enforcer
 
     /**
      * Headers for GET /agent/policy. The version comes from Client::VERSION (the
-     * one package version); an installation that required only Enforcer.php
-     * still declares its kind and capabilities, just without a version.
+     * one package version). Since SIL-2568 the constructor loads Client.php when
+     * only Enforcer.php was required; the check below stays as a safeguard.
      *
      * @return array<int,string>
      */
     private function policyHeaders(): array
     {
         $version = \class_exists(Client::class) ? Client::VERSION : '';
-        $caps    = self::ENFORCER_CAPS . ($this->spoofCapable() ? ',spoof' : '');
-        $id      = self::ENFORCER_KIND . ($version !== '' ? '/' . $version : '') . ' caps=' . $caps;
-        return ['x-api-key: ' . $this->apiKey, 'X-SilentShield-Enforcer: ' . $id];
+        $caps    = self::ENFORCER_CAPS;
+        if ($this->spoofCapable()) {
+            $caps[] = 'ip';
+            $caps[] = 'spoof';
+        }
+        if ($this->visitorRateCapable()) {
+            $caps[] = 'visitor_rate';
+        }
+        sort($caps, SORT_STRING);
+        $id      = self::ENFORCER_KIND . ($version !== '' ? '/' . $version : '') . ' caps=' . implode(',', $caps);
+        return array_merge(['x-api-key: ' . $this->apiKey, 'X-SilentShield-Enforcer: ' . $id], $this->sdkHeader());
+    }
+
+    /**
+     * Headers for the block report (POST /agent/telemetry).
+     *
+     * @return array<int,string>
+     */
+    private function reportHeaders(): array
+    {
+        return array_merge(['Content-Type: application/json', 'x-api-key: ' . $this->apiKey], $this->sdkHeader());
+    }
+
+    /**
+     * plan/121 Ink. 7 (SIL-385): die eigene Fassung als `X-SS-SDK`, wie im
+     * Client. Ohne sie bleibt ein reiner Enforcer-Kunde im Dashboard ohne
+     * Einbindung, und der Hinweis „veraltet" erreicht ihn nie. Die API nimmt
+     * nur „name/version" an — ohne Client::VERSION fällt die Zeile weg.
+     *
+     * @return array<int,string>
+     */
+    private function sdkHeader(): array
+    {
+        $version = \class_exists(Client::class) ? Client::VERSION : '';
+        return $version !== '' ? ['X-SS-SDK: php/' . $version] : [];
     }
 
     /** The enforcer knows where the visitor's address comes from. */
     private function spoofCapable(): bool
     {
         return $this->trustedProxies !== [] || $this->directConnection;
+    }
+
+    /**
+     * Per-visitor throttling runs (and is declared) only with a trustworthy
+     * visitor address and not switched off — the same rule as goagent's
+     * TrustedProxies / VisitorRateDirect.
+     */
+    private function visitorRateCapable(): bool
+    {
+        return !$this->disableVisitorRate && $this->spoofCapable();
     }
 
     /**
@@ -506,17 +695,48 @@ final class Enforcer
     }
 
     /**
+     * The decisive rule (first match wins), or null for none. A per-visitor
+     * throttle alone counts as the decision when nothing else matched — as
+     * Evaluate in the server.
+     *
      * @param array<int,array<string,mixed>> $rules
      * @param array<int,string>              $behaviors
+     * @param array<string,mixed>            $facts ip, ua, server (request facts)
      * @return array<string,mixed>|null
      */
-    private function evaluate(array $rules, string $slug, string $category, bool $verified, string $path, string $method, array $behaviors = [], bool $spoof = false): ?array
+    private function evaluate(array $rules, string $slug, string $category, bool $verified, string $path, string $method, array $behaviors = [], bool $spoof = false, array $facts = []): ?array
     {
-        foreach ($rules as $rule) {
+        return $this->evaluateDecision($rules, $slug, $category, $verified, $path, $method, $behaviors, $spoof, $facts)['rule'];
+    }
+
+    /**
+     * Mirrors Evaluate in api/core/agentpolicy/policy.go. First match wins,
+     * EXCEPT a throttle — with rate_limit.key (per visitor, SIL-2765) or
+     * without (per agent, SIL-2808): it is not terminal but collected, and
+     * evaluation continues — otherwise a throttle under its limit meant
+     * "allow" and a later deny (a blocked User-Agent on POST /wp-login.php)
+     * never fired. 'rule' is the first other matching rule, or the first
+     * collected throttle when nothing else matched; 'index' its 0-based
+     * position (-1 for none); 'throttles' every collected per-visitor throttle
+     * and 'agent_throttles' every collected throttle without key, in order as
+     * [rule index, rate_limit] (sdks/testvectors/agent_rate.json).
+     *
+     * @param array<int,mixed>    $rules
+     * @param array<int,string>   $behaviors
+     * @param array<string,mixed> $facts
+     * @return array{rule:array<string,mixed>|null,index:int,throttles:array<int,array{0:int,1:array<string,mixed>}>,agent_throttles:array<int,array{0:int,1:mixed}>}
+     */
+    private function evaluateDecision(array $rules, string $slug, string $category, bool $verified, string $path, string $method, array $behaviors = [], bool $spoof = false, array $facts = []): array
+    {
+        $throttles = [];
+        $agents    = [];
+        $first     = null;
+        $firstIdx  = -1;
+        foreach (array_values($rules) as $i => $rule) {
             if (!\is_array($rule)) {
                 continue;
             }
-            if (!$this->matchApplies(\is_array($rule['match'] ?? null) ? $rule['match'] : [], $slug, $category, $verified, $behaviors, $spoof)) {
+            if (!$this->matchApplies(\is_array($rule['match'] ?? null) ? $rule['match'] : [], $slug, $category, $verified, $behaviors, $spoof, $facts)) {
                 continue;
             }
             if (!$this->pathMatches((string) ($rule['path_pattern'] ?? ''), $path)) {
@@ -525,9 +745,33 @@ final class Enforcer
             if (!$this->methodMatches(\is_array($rule['methods'] ?? null) ? $rule['methods'] : [], $method)) {
                 continue;
             }
-            return $rule;
+            if (($rule['action'] ?? '') === 'throttle') {
+                if (self::hasVisitorRate($rule)) {
+                    $throttles[] = [$i, $rule['rate_limit']];
+                } else {
+                    $agents[] = [$i, $rule['rate_limit'] ?? null];
+                }
+                if ($first === null) {
+                    $first    = $rule;
+                    $firstIdx = $i;
+                }
+                continue;
+            }
+            return ['rule' => $rule, 'index' => $i, 'throttles' => $throttles, 'agent_throttles' => $agents];
         }
-        return null;
+        return ['rule' => $first, 'index' => $firstIdx, 'throttles' => $throttles, 'agent_throttles' => $agents];
+    }
+
+    /**
+     * A throttle rule with a per-visitor key — HasVisitorRate in the server.
+     *
+     * @param array<string,mixed> $rule
+     */
+    private static function hasVisitorRate(array $rule): bool
+    {
+        return ($rule['action'] ?? '') === 'throttle'
+            && \is_array($rule['rate_limit'] ?? null)
+            && (string) ($rule['rate_limit']['key'] ?? '') !== '';
     }
 
     /**
@@ -536,16 +780,25 @@ final class Enforcer
      * (case-sensitive, as the server does); spoof hits only a definitively
      * refuted identity (see identify).
      *
+     * The managed request conditions ip, user_agent and header (SIL-552,
+     * SIL-2799) read $facts: 'ip' the visitor address (as goagent's clientIP:
+     * X-Forwarded-For only behind a trusted proxy), 'ua' the User-Agent,
+     * 'server' the $_SERVER array for headers. Without a fact they never match.
+     *
      * @param array<string,mixed> $match
      * @param array<int,string>   $behaviors
+     * @param array<string,mixed> $facts
      */
-    private function matchApplies(array $match, string $slug, string $category, bool $verified, array $behaviors = [], bool $spoof = false): bool
+    private function matchApplies(array $match, string $slug, string $category, bool $verified, array $behaviors = [], bool $spoof = false, array $facts = []): bool
     {
         return match ((string) ($match['type'] ?? '')) {
-            'any'            => true,
+            'ip'             => $this->ipListMatches((string) ($match['value'] ?? ''), (string) ($facts['ip'] ?? '')),
+            'user_agent'     => self::userAgentMatches((string) ($match['value'] ?? ''), (string) ($facts['ua'] ?? '')),
+            'header'         => self::headerMatches((string) ($match['value'] ?? ''), \is_array($facts['server'] ?? null) ? $facts['server'] : null),
+            'any'            => $slug !== '', // SIL-1455: any und unsigned meinen Agenten. Ohne Agentenidentität (Browser, unbekannter Client) greifen sie nicht, wie im Server.
             'agent_slug'     => $slug !== '' && $slug === (string) ($match['value'] ?? ''),
             'agent_category' => $this->categoryMatches((string) ($match['value'] ?? ''), $category, $behaviors),
-            'unsigned'       => !$verified,
+            'unsigned'       => $slug !== '' && !$verified,
             'spoof'          => $spoof,
             default          => false,
         };
@@ -604,17 +857,540 @@ final class Enforcer
         if ($requests <= 0 || $window <= 0) {
             return [true, 0];
         }
-        $now    = time();
+        $now    = $this->now();
         $bucket = intdiv($now, $window);
-        $file   = $this->cacheDir . '/silentshield_thr_' . md5($key) . '_' . $bucket;
-        $count  = (int) @file_get_contents($file);
-        $count++;
-        @file_put_contents($file, (string) $count, LOCK_EX);
-        if ($count > $requests) {
+        // SIL-2881: im privaten Zählerverzeichnis je Fenster (aufgeräumt), nicht
+        // mehr als vorhersagbare Datei im Cache-Verzeichnis, die nie gelöscht wurde.
+        $count  = $this->incrementWindowCounter('thr_' . md5($key), $window, $bucket, $now);
+        if ($count !== null && $count > $requests) {
             $retry = (($bucket + 1) * $window) - $now;
             return [false, $retry < 1 ? 1 : $retry];
         }
         return [true, 0];
+    }
+
+    // --- managed request conditions (SIL-552, SIL-2799) -------------------
+
+    /**
+     * ipMatches in the server: the address lies in any IP or CIDR of the
+     * comma-separated list. IPv4-mapped IPv6 counts as IPv4 on both sides.
+     */
+    private function ipListMatches(string $list, string $ip): bool
+    {
+        $bin = self::ipBytes($ip);
+        if ($bin === null) {
+            return false;
+        }
+        $addr = (string) inet_ntop($bin);
+        foreach (explode(',', $list) as $part) {
+            $part = trim($part);
+            if ($part === '') {
+                continue;
+            }
+            if (!str_contains($part, '/')) {
+                $other = self::ipBytes($part);
+                if ($other !== null && $other === $bin) {
+                    return true;
+                }
+                continue;
+            }
+            [$subnet, $bits] = explode('/', $part, 2);
+            $net = self::ipBytes($subnet);
+            if ($net === null || !ctype_digit($bits)) {
+                continue;
+            }
+            if ($this->ipInCidr($addr, inet_ntop($net) . '/' . $bits)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** user_agent: case-insensitive substring, an empty value never matches. */
+    private static function userAgentMatches(string $value, string $ua): bool
+    {
+        $v = trim($value);
+        return $v !== '' && str_contains(strtolower($ua), strtolower($v));
+    }
+
+    /**
+     * header: "Name" = present and non-empty, "Name=value" = equal ignoring
+     * case and surrounding space (headerMatches in the server). Headers come
+     * from $_SERVER (HTTP_X_FOO; Content-Type/-Length without prefix).
+     *
+     * @param array<string,mixed>|null $server
+     */
+    private static function headerMatches(string $value, ?array $server): bool
+    {
+        if ($server === null) {
+            return false;
+        }
+        $parts = explode('=', $value, 2);
+        $name  = trim($parts[0]);
+        if ($name === '') {
+            return false;
+        }
+        $key = strtoupper(str_replace('-', '_', $name));
+        $raw = $server['HTTP_' . $key] ?? (\in_array($key, ['CONTENT_TYPE', 'CONTENT_LENGTH'], true) ? ($server[$key] ?? '') : '');
+        $got = trim(\is_scalar($raw) ? (string) $raw : '');
+        if (\count($parts) === 1) {
+            return $got !== '';
+        }
+        return strcasecmp($got, trim($parts[1])) === 0;
+    }
+
+    // --- per-visitor throttling (plan/234 I3, SIL-2799) ---------------------
+
+    /**
+     * Counts the request against every collected per-visitor throttle and
+     * reports whether any is over its limit, with the longest Retry-After —
+     * countVisitorThrottles in goagent. Fail-open throughout: not capable (no
+     * trustworthy visitor address, switched off), no valid address, an
+     * address that is one of our own trusted proxies, an unknown key — never
+     * a shared bucket.
+     *
+     * The counter belongs to the rule's identity ($ruleIds, visitorRuleIds),
+     * not its position (SIL-2883, like goagent since SIL-2805).
+     *
+     * @param array<int,array{0:int,1:array<string,mixed>}> $throttles
+     * @param array<string,mixed>                           $server
+     * @param array<int,string>                             $ruleIds
+     * @return array{0:bool,1:int} [over, retryAfterSeconds]
+     */
+    private function countVisitorThrottles(array $throttles, array $server, string $path, array $ruleIds = []): array
+    {
+        if ($throttles === [] || !$this->visitorRateCapable()) {
+            return [false, 0];
+        }
+        [$ip, $trustworthy] = $this->visitorIp($server);
+        $ip = trim($ip);
+        if (!$trustworthy || self::ipBytes($ip) === null || $this->isTrustedProxy(self::normalizeIp($ip))) {
+            return [false, 0];
+        }
+        $now   = $this->now();
+        $over  = false;
+        $retry = 0;
+        foreach ($throttles as [$index, $rl]) {
+            $bucket = self::visitorBucket((string) ($rl['key'] ?? ''), $ip, $path);
+            if ($bucket === null) {
+                continue;
+            }
+            $ruleId = $ruleIds[$index] ?? ('i' . $index);
+            $key    = $ruleId . '|' . $bucket;
+            if (($rl['key'] ?? '') === 'ip_path') {
+                $key = $this->visitorPathKey($ruleId, (string) self::visitorBucket('ip', $ip, $path), $key, (int) ($rl['window_sec'] ?? 0), $now);
+            }
+            [$ok, $r] = $this->visitorAllow($key, (int) ($rl['requests'] ?? 0), (int) ($rl['window_sec'] ?? 0), $now);
+            if (!$ok) {
+                $over  = true;
+                $retry = max($retry, $r);
+            }
+        }
+        return [$over, $retry];
+    }
+
+    /**
+     * The counter key of one ip_path request (SIL-2956). Bis dahin war jeder
+     * neue Pfad eine neue Zählerdatei: EINE Adresse mit wechselnden Pfaden
+     * (/x1, /x2, …) füllte die MAX_COUNTER_FILES_PER_WINDOW Dateien des
+     * Fensters, danach wurde kein neuer Eimer mehr gezählt — auch nicht der
+     * Login-Zähler anderer Besucher oder ihr eigener (fail-open für alle). Jetzt
+     * bekommt ein Besucher (Regel + ip-Identität) je Fenster höchstens
+     * MAX_PATHS_PER_VISITOR eigene Pfadzähler; jeder weitere neue Pfad zählt in
+     * EINEN Überlauf-Zähler dieses Besuchers mit derselben Grenze.
+     * "#paths"/"#overflow" an zweiter Stelle kann keine ip-Identität sein.
+     */
+    private function visitorPathKey(string $ruleId, string $visitor, string $pathKey, int $windowSec, int $now): string
+    {
+        if ($windowSec <= 0 || $visitor === '') {
+            return $pathKey;
+        }
+        $window = intdiv($now, $windowSec);
+        if ($this->windowCounterExists('vr_' . md5($pathKey), $windowSec, $window)) {
+            return $pathKey;
+        }
+        $paths = $this->incrementWindowCounter('vr_' . md5($ruleId . '|#paths|' . $visitor), $windowSec, $window, $now);
+        if ($paths !== null && $paths > self::MAX_PATHS_PER_VISITOR) {
+            return $ruleId . '|#overflow|' . $visitor;
+        }
+        return $pathKey;
+    }
+
+    /** Whether the counter $name of this window exists (APCu or file), without counting. */
+    private function windowCounterExists(string $name, int $windowSec, int $window): bool
+    {
+        if (\function_exists('apcu_enabled') && apcu_enabled()
+            && apcu_exists('silentshield_' . $name . '_' . $windowSec . '_' . $window)) {
+            return true;
+        }
+        $root = $this->counterRoot();
+        if ($root === null) {
+            return false;
+        }
+        $file = $root . '/w' . $windowSec . '_' . $window . '/' . $name;
+        clearstatcache(true, $file);
+        return is_file($file) && !is_link($file);
+    }
+
+    /**
+     * The canonical per-visitor bucket — VisitorBucket in the server, fixed by
+     * sdks/testvectors/visitor_rate.json:
+     *   ip        → "203.0.113.7" / "2001:db8::/64" (IPv6 always per /64)
+     *   ip_prefix → "203.0.113.0/24" / "2001:db8:1:2::/64"
+     *   ip_path   → the ip identity + "|" + path
+     * null = nothing to count by (invalid address, unknown key) → no throttle.
+     */
+    private static function visitorBucket(string $key, string $ip, string $path): ?string
+    {
+        $bin = self::ipBytes($ip);
+        if ($bin === null) {
+            return null;
+        }
+        $v4 = \strlen($bin) === 4;
+        switch ($key) {
+            case 'ip':
+            case 'ip_path':
+                $id = $v4 ? (string) inet_ntop($bin) : self::formatIpv6(self::maskBytes($bin, self::IPV6_PREFIX_BITS)) . '/' . self::IPV6_PREFIX_BITS;
+                return $key === 'ip_path' ? $id . '|' . $path : $id;
+            case 'ip_prefix':
+                $bits = $v4 ? self::IPV4_PREFIX_BITS : self::IPV6_PREFIX_BITS;
+                $net  = self::maskBytes($bin, $bits);
+                return ($v4 ? (string) inet_ntop($net) : self::formatIpv6($net)) . '/' . $bits;
+        }
+        return null;
+    }
+
+    /**
+     * Packed address bytes, IPv4-mapped IPv6 unmapped to 4 bytes and a zone
+     * (%eth0) dropped; null when it does not parse.
+     */
+    private static function ipBytes(string $ip): ?string
+    {
+        $ip = trim($ip);
+        if (($pct = strpos($ip, '%')) !== false) {
+            $ip = substr($ip, 0, $pct);
+        }
+        if ($ip === '') {
+            return null;
+        }
+        $bin = @inet_pton($ip);
+        if ($bin === false) {
+            return null;
+        }
+        if (\strlen($bin) === 16 && strncmp($bin, str_repeat("\0", 10) . "\xff\xff", 12) === 0) {
+            return substr($bin, 12);
+        }
+        return $bin;
+    }
+
+    /** Zeroes every bit after the first $bits. */
+    private static function maskBytes(string $bin, int $bits): string
+    {
+        $out = '';
+        $len = \strlen($bin);
+        for ($i = 0; $i < $len; $i++) {
+            $keep = max(0, min(8, $bits - $i * 8));
+            $out .= \chr(\ord($bin[$i]) & ((0xff << (8 - $keep)) & 0xff));
+        }
+        return $out;
+    }
+
+    /**
+     * RFC 5952 text of a 16-byte address, exactly as Go's netip prints it
+     * (lowercase, no leading zeros, the longest run of ≥ 2 zero groups — the
+     * first on a tie — as "::", never dotted IPv4). inet_ntop is not used: its
+     * output differs between platforms (e.g. "::a.b.c.d").
+     */
+    private static function formatIpv6(string $bin): string
+    {
+        $groups = array_values(unpack('n8', $bin));
+        $bestStart = -1;
+        $bestLen   = 0;
+        for ($i = 0; $i < 8; $i++) {
+            if ($groups[$i] !== 0) {
+                continue;
+            }
+            $j = $i;
+            while ($j < 8 && $groups[$j] === 0) {
+                $j++;
+            }
+            if ($j - $i > $bestLen) {
+                $bestStart = $i;
+                $bestLen   = $j - $i;
+            }
+            $i = $j;
+        }
+        $hex = array_map(static fn (int $g): string => dechex($g), $groups);
+        if ($bestLen < 2) {
+            return implode(':', $hex);
+        }
+        $head = implode(':', \array_slice($hex, 0, $bestStart));
+        $tail = implode(':', \array_slice($hex, $bestStart + $bestLen));
+        return $head . '::' . $tail;
+    }
+
+    /**
+     * Fixed-window counter for one bucket: window = floor(now / window_sec);
+     * the (requests+1)-th request in the same window is over, Retry-After =
+     * seconds to the window end (≥ 1). Invalid limits never throttle. APCu
+     * when available (shared by all PHP-FPM workers, atomic), else a locked
+     * file in the private counter directory. Best-effort: a storage error lets
+     * the request pass.
+     *
+     * @return array{0:bool,1:int} [allowed, retryAfterSeconds]
+     */
+    private function visitorAllow(string $key, int $limit, int $windowSec, int $now): array
+    {
+        if ($limit <= 0 || $windowSec <= 0 || $key === '') {
+            return [true, 0];
+        }
+        $window = intdiv($now, $windowSec);
+        $ends   = ($window + 1) * $windowSec;
+        $count  = $this->incrementWindowCounter('vr_' . md5($key), $windowSec, $window, $now);
+        if ($count === null || $count <= $limit) {
+            return [true, 0];
+        }
+        return [false, max(1, $ends - $now)];
+    }
+
+    /**
+     * Rule identities for the per-visitor counters — visitorRuleIDs in goagent
+     * (SIL-2805, here SIL-2883). Before, the counter hung on the rule index: a
+     * bundle change that added a rule in front shifted every throttle by one,
+     * it restarted at zero (one window too generous) and a new rule at the old
+     * position inherited foreign counts. The identity is what defines the
+     * bucket: condition, path, methods and the visitor key — deliberately NOT
+     * limit and window, so tuning a number keeps the counter. Identical rules
+     * get a running number, otherwise one request counted twice into one
+     * counter.
+     *
+     * @param array<int|string,mixed> $rules
+     * @return array<int,string> index => identity
+     */
+    private static function visitorRuleIds(array $rules): array
+    {
+        $ids  = [];
+        $seen = [];
+        foreach (array_values($rules) as $i => $rule) {
+            $rule    = \is_array($rule) ? $rule : [];
+            $match   = \is_array($rule['match'] ?? null) ? $rule['match'] : [];
+            $methods = \is_array($rule['methods'] ?? null) ? array_map('strval', array_values($rule['methods'])) : [];
+            $rl      = \is_array($rule['rate_limit'] ?? null) ? $rule['rate_limit'] : [];
+            $raw     = json_encode([
+                'm' => ['type' => (string) ($match['type'] ?? ''), 'value' => (string) ($match['value'] ?? '')],
+                'p' => (string) ($rule['path_pattern'] ?? ''),
+                'v' => $methods,
+                'k' => (string) ($rl['key'] ?? ''),
+            ]);
+            $id = substr(hash('sha256', $raw === false ? 'i' . $i : $raw), 0, 16);
+            $seen[$id] = ($seen[$id] ?? 0) + 1;
+            if ($seen[$id] > 1) {
+                $id .= '#' . $seen[$id];
+            }
+            $ids[$i] = $id;
+        }
+        return $ids;
+    }
+
+    /**
+     * Increments the counter $name for one fixed window and returns it, or null
+     * when no storage worked (the caller lets the request pass).
+     *
+     * Without APCu (SIL-2881) the counter is a file in
+     * <cache_dir>/silentshield_counters/w<window_sec>_<window>/: the root is a
+     * private directory (0700, own owner, no symlink), a symlink in place of a
+     * counter file is refused (O_NOFOLLOW is not available in PHP, so the link
+     * is checked and new files are created exclusively with 'x'), each window
+     * directory holds at most MAX_COUNTER_FILES_PER_WINDOW files, and ended
+     * windows are removed as whole directories when a new window starts —
+     * no glob over every file on the request path any more.
+     */
+    private function incrementWindowCounter(string $name, int $windowSec, int $window, int $now): ?int
+    {
+        $ends = ($window + 1) * $windowSec;
+        if (\function_exists('apcu_enabled') && apcu_enabled()) {
+            $key = 'silentshield_' . $name . '_' . $windowSec . '_' . $window;
+            $ttl = max(1, $ends - $now);
+            apcu_add($key, 0, $ttl);
+            $n = apcu_inc($key, 1, $ok, $ttl);
+            if (\is_int($n) && $ok !== false) {
+                return $n;
+            }
+        }
+        $dir = $this->windowDir($windowSec, $window, $now);
+        if ($dir === null) {
+            return null;
+        }
+        $file = $dir . '/' . $name;
+        clearstatcache(true, $file);
+        if (is_link($file)) {
+            return null;
+        }
+        $fh = false;
+        if (!file_exists($file)) {
+            if (!$this->reserveCounterFile($dir)) {
+                return null; // Obergrenze erreicht → nicht zählen (fail-open)
+            }
+            // 'x' legt exklusiv an und folgt keinem Symlink (O_CREAT|O_EXCL).
+            $fh = @fopen($file, 'x+');
+        }
+        if ($fh === false) {
+            clearstatcache(true, $file);
+            if (is_link($file)) {
+                return null;
+            }
+            $fh = @fopen($file, 'r+');
+        }
+        if ($fh === false) {
+            return null;
+        }
+        try {
+            if (!flock($fh, LOCK_EX)) {
+                return null;
+            }
+            $n = (int) stream_get_contents($fh) + 1;
+            ftruncate($fh, 0);
+            rewind($fh);
+            fwrite($fh, (string) $n);
+            fflush($fh);
+            flock($fh, LOCK_UN);
+        } finally {
+            fclose($fh);
+        }
+        return $n;
+    }
+
+    /**
+     * The directory of one window, created on first use. Creating it sweeps
+     * every ended window — at most once per window, not per request.
+     */
+    private function windowDir(int $windowSec, int $window, int $now): ?string
+    {
+        $root = $this->counterRoot();
+        if ($root === null) {
+            return null;
+        }
+        $dir = $root . '/w' . $windowSec . '_' . $window;
+        clearstatcache(true, $dir);
+        if (is_link($dir)) {
+            return null;
+        }
+        if (!is_dir($dir)) {
+            if (@mkdir($dir, 0700)) {
+                $this->sweepCounterWindows($root, $now);
+            }
+            clearstatcache(true, $dir);
+            if (is_link($dir) || !is_dir($dir)) {
+                return null;
+            }
+        }
+        return $dir;
+    }
+
+    /** Counts one more file in the window directory; false at the bound. */
+    private function reserveCounterFile(string $dir): bool
+    {
+        $file = $dir . '/.files';
+        clearstatcache(true, $file);
+        if (is_link($file)) {
+            return false;
+        }
+        $fh = @fopen($file, 'c+');
+        if ($fh === false) {
+            return false;
+        }
+        try {
+            if (!flock($fh, LOCK_EX)) {
+                return false;
+            }
+            $n = (int) stream_get_contents($fh);
+            if ($n >= self::MAX_COUNTER_FILES_PER_WINDOW) {
+                flock($fh, LOCK_UN);
+                return false;
+            }
+            ftruncate($fh, 0);
+            rewind($fh);
+            fwrite($fh, (string) ($n + 1));
+            fflush($fh);
+            flock($fh, LOCK_UN);
+            return true;
+        } finally {
+            fclose($fh);
+        }
+    }
+
+    /** Removes every window directory whose window has ended. */
+    private function sweepCounterWindows(string $root, int $now): void
+    {
+        foreach (@scandir($root) ?: [] as $entry) {
+            if (!preg_match('/^w(\d+)_(\d+)$/', $entry, $m)) {
+                continue;
+            }
+            if (((int) $m[2] + 1) * (int) $m[1] > $now) {
+                continue;
+            }
+            $dir = $root . '/' . $entry;
+            if (is_link($dir)) {
+                @unlink($dir);
+                continue;
+            }
+            foreach (@scandir($dir) ?: [] as $f) {
+                if ($f !== '.' && $f !== '..') {
+                    @unlink($dir . '/' . $f);
+                }
+            }
+            @rmdir($dir);
+        }
+    }
+
+    /** The private counter root, or null when it cannot be made private. */
+    private function counterRoot(): ?string
+    {
+        if ($this->counterRoot === null) {
+            $root = $this->cacheDir . '/' . self::COUNTER_DIR;
+            $this->counterRoot = $this->cacheReady() && self::ensurePrivateDir($root) ? $root : '';
+        }
+        return $this->counterRoot === '' ? null : $this->counterRoot;
+    }
+
+    /**
+     * Whether the cache dir may be used. An explicit cache_dir is the
+     * operator's choice and used as before; the default directory must be
+     * private (ensurePrivateDir). If a neighbour planted it (symlink, foreign
+     * owner), the enforcer pauses — fail-open, one log line per request — and
+     * never reads a bundle from there.
+     */
+    private function cacheReady(): bool
+    {
+        if ($this->cacheDirUsable === null) {
+            $this->cacheDirUsable = !$this->defaultCacheDir || self::ensurePrivateDir($this->cacheDir);
+            if (!$this->cacheDirUsable) {
+                error_log('SilentShield Enforcer: cache directory ' . $this->cacheDir
+                    . ' is not private (symlink, foreign owner or open permissions); enforcement paused.'
+                    . ' Set the cache_dir option to a directory only this site can write.');
+            }
+        }
+        return $this->cacheDirUsable;
+    }
+
+    /**
+     * <system temp>/silentshield-<user>: one directory per system user — the
+     * same one the Client uses (SIL-2892), so both share one private place.
+     */
+    private static function defaultCacheDirPath(): string
+    {
+        return Client::privateCacheDirPath();
+    }
+
+    /** See Client::ensurePrivateDir (one implementation for both). */
+    private static function ensurePrivateDir(string $dir): bool
+    {
+        return Client::ensurePrivateDir($dir);
+    }
+
+    private function now(): int
+    {
+        return $this->clock !== null ? (int) ($this->clock)() : time();
     }
 
     // --- helpers ------------------------------------------------------------
@@ -680,6 +1456,25 @@ final class Enforcer
         ]);
         @curl_exec($ch);
         curl_close($ch);
+    }
+
+    /**
+     * The path a block report carries (SIL-602): without the opt-in the bare
+     * path, with send_full_uri path + query. The fragment is never sent.
+     *
+     * @param array<string,mixed> $server
+     */
+    private function reportPath(array $server): string
+    {
+        $path = $this->requestPath($server);
+        if (!$this->sendFullUri) {
+            return $path;
+        }
+        $query = parse_url(isset($server['REQUEST_URI']) ? (string) $server['REQUEST_URI'] : '/', PHP_URL_QUERY);
+        if (!\is_string($query) || $query === '') {
+            return $path;
+        }
+        return substr($path . '?' . $query, 0, self::FULL_URI_MAX);
     }
 
     /** @param array<string,mixed> $server */

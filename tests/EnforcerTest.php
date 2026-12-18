@@ -9,8 +9,7 @@ declare(strict_types=1);
  * Run: php tests/EnforcerTest.php
  */
 
-require __DIR__ . '/../src/Client.php';
-require __DIR__ . '/../src/Enforcer.php';
+require __DIR__ . '/bootstrap.php';
 
 use SilentShield\Enforcer;
 
@@ -75,13 +74,34 @@ check('evaluate throttle (category)', 'throttle', priv($enf, 'evaluate', [$rules
 check('evaluate allow (no match)', null, priv($enf, 'evaluate', [$rules, 'other', 'search', false, '/', 'GET']));
 
 $pathRule = [['match' => ['type' => 'any'], 'path_pattern' => '/admin*', 'action' => 'deny']];
-check('evaluate path prefix match', 'deny', priv($enf, 'evaluate', [$pathRule, '', '', false, '/admin/x', 'GET'])['action'] ?? null);
-check('evaluate path miss', null, priv($enf, 'evaluate', [$pathRule, '', '', false, '/home', 'GET']));
+check('evaluate path prefix match', 'deny', priv($enf, 'evaluate', [$pathRule, 'gptbot', '', false, '/admin/x', 'GET'])['action'] ?? null);
+check('evaluate path miss', null, priv($enf, 'evaluate', [$pathRule, 'gptbot', '', false, '/home', 'GET']));
 
 // --- match types ---
-check('match any', true, priv($enf, 'matchApplies', [['type' => 'any'], '', '', true]));
-check('match unsigned', true, priv($enf, 'matchApplies', [['type' => 'unsigned'], '', '', false]));
-check('match unsigned (verified) false', false, priv($enf, 'matchApplies', [['type' => 'unsigned'], '', '', true]));
+check('match any', true, priv($enf, 'matchApplies', [['type' => 'any'], 'gptbot', '', true]));
+check('match unsigned', true, priv($enf, 'matchApplies', [['type' => 'unsigned'], 'gptbot', '', false]));
+check('match unsigned (verified) false', false, priv($enf, 'matchApplies', [['type' => 'unsigned'], 'gptbot', '', true]));
+
+// SIL-1455: `unsigned` and `any` mean agents. A browser (or a request without
+// any agent identity) is never hit, even with a deny rule — before, an old
+// "verified_only" policy (unsigned → deny) blocked every human visitor in
+// enforce mode. GPTBot is still blocked. Runs identify + evaluate like decide.
+$agentBundle = ['agents' => [[
+    'slug' => 'gptbot', 'category' => 'training', 'ua_tokens' => ['gptbot'], 'cidrs' => ['10.0.0.0/8'],
+]]];
+foreach (['unsigned', 'any'] as $type) {
+    $rule = [['match' => ['type' => $type], 'action' => 'deny']];
+    foreach (['browser' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120', 'no UA' => ''] as $label => $ua) {
+        [$s, $c, $v, $bh] = priv($enf, 'identify', [$ua, $agentBundle, ['REMOTE_ADDR' => '203.0.113.7']]);
+        check("SIL-1455 {$type} deny: {$label} without agent identity passes", null,
+            priv($enf, 'evaluate', [$rule, $s, $c, $v, '/', 'GET', $bh]));
+    }
+    [$s, $c, $v, $bh] = priv($enf, 'identify', ['Mozilla/5.0 (compatible; GPTBot/1.4)', $agentBundle, ['REMOTE_ADDR' => '203.0.113.7']]);
+    check("SIL-1455 {$type} deny: GPTBot blocked", 'deny',
+        priv($enf, 'evaluate', [$rule, $s, $c, $v, '/', 'GET', $bh])['action'] ?? null);
+}
+check('SIL-1455 match unsigned without slug false', false, priv($enf, 'matchApplies', [['type' => 'unsigned'], '', '', false]));
+check('SIL-1455 match any without slug false', false, priv($enf, 'matchApplies', [['type' => 'any'], '', '', false]));
 check('match bogus false', false, priv($enf, 'matchApplies', [['type' => 'bogus'], 'x', 'y', false]));
 
 // --- behaviours (plan/131 E35) ---
@@ -168,11 +188,21 @@ check('proxied: comma-string option works too', '203.0.113.7',
 $ph = priv($enf, 'policyHeaders', []);
 check('policy fetch sends the api key', true, in_array('x-api-key: test-key', $ph, true));
 check('policy fetch declares the enforcer (no option: no spoof)', true,
-    in_array('X-SilentShield-Enforcer: sdk-php/' . \SilentShield\Client::VERSION . ' caps=behaviors', $ph, true));
+    in_array('X-SilentShield-Enforcer: sdk-php/' . \SilentShield\Client::VERSION . ' caps=behaviors,header,user_agent', $ph, true));
 check('policy fetch declares spoof with direct_connection', true,
-    in_array('X-SilentShield-Enforcer: sdk-php/' . \SilentShield\Client::VERSION . ' caps=behaviors,spoof', priv($direct, 'policyHeaders', []), true));
+    in_array('X-SilentShield-Enforcer: sdk-php/' . \SilentShield\Client::VERSION . ' caps=behaviors,header,ip,spoof,user_agent,visitor_rate', priv($direct, 'policyHeaders', []), true));
 check('policy fetch declares spoof with trusted_proxies', true,
-    in_array('X-SilentShield-Enforcer: sdk-php/' . \SilentShield\Client::VERSION . ' caps=behaviors,spoof', priv($proxied, 'policyHeaders', []), true));
+    in_array('X-SilentShield-Enforcer: sdk-php/' . \SilentShield\Client::VERSION . ' caps=behaviors,header,ip,spoof,user_agent,visitor_rate', priv($proxied, 'policyHeaders', []), true));
+
+// --- SDK version header on every enforcer call (plan/121 Ink. 7, SIL-385) ---
+// The API records the integration from `X-SS-SDK`; the enforcer's two calls sent
+// none, so an enforcer-only customer never showed up and never saw "outdated".
+$sdkLine = 'X-SS-SDK: php/' . \SilentShield\Client::VERSION;
+check('policy fetch sends X-SS-SDK', true, in_array($sdkLine, $ph, true));
+$rh = priv($enf, 'reportHeaders', []);
+check('block report sends X-SS-SDK', true, in_array($sdkLine, $rh, true));
+check('block report sends the api key', true, in_array('x-api-key: test-key', $rh, true));
+check('block report sends json content type', true, in_array('Content-Type: application/json', $rh, true));
 
 // --- path / method matchers ---
 check('path * matches', true, priv($enf, 'pathMatches', ['*', '/anything']));
@@ -204,6 +234,40 @@ check('reportBlocks off without api key', false, privProp(new Enforcer(''), 'rep
 $noop = new Enforcer('test-key', ['disable_block_reports' => true]);
 $noop->reportBlock(['HTTP_USER_AGENT' => 'GPTBot', 'REMOTE_ADDR' => '1.2.3.4', 'REQUEST_URI' => '/x', 'REQUEST_METHOD' => 'GET'], 403);
 check('reportBlock is a no-op when disabled', true, true);
+
+// SIL-602: „volle URI senden“ ist ein Opt-in. Ohne Option verlässt kein
+// Query-String den Server; mit Option Pfad + Query, nie das Fragment, gekappt
+// oberhalb der Server-Grenze (512 Byte + längste E-Mail).
+$srv = ['REQUEST_URI' => '/blocked?q=shoes&p=2#top'];
+check('SIL-602: block report strips the query by default', '/blocked', priv($enf, 'reportPath', [$srv]));
+$full = new Enforcer('test-key', ['send_full_uri' => true]);
+check('SIL-602: send_full_uri keeps the query, drops the fragment', '/blocked?q=shoes&p=2', priv($full, 'reportPath', [$srv]));
+check('SIL-602: send_full_uri without query stays bare', '/plain', priv($full, 'reportPath', [['REQUEST_URI' => '/plain?']]));
+check('SIL-602: send_full_uri caps at 1024 bytes', 1024, strlen(priv($full, 'reportPath', [['REQUEST_URI' => '/s?q=' . str_repeat('a', 5000)]])));
+
+// --- SIL-1726: Sperrmeldung nur mit belegter Besucheradresse ---
+// Bisher stand REMOTE_ADDR in der Meldung, auch mit trusted_proxies — hinter
+// einem Proxy dessen Adresse, und der Dienst fuehrte den echten, gesperrten Bot
+// als gefaelscht.
+$reportIpOf = function (array $opts, string $peer, string $xff = '') {
+    $server = ['REMOTE_ADDR' => $peer, 'HTTP_USER_AGENT' => 'GPTBot', 'REQUEST_URI' => '/x', 'REQUEST_METHOD' => 'GET'];
+    if ($xff !== '') {
+        $server['HTTP_X_FORWARDED_FOR'] = $xff;
+    }
+    $s = priv(new Enforcer('test-key', $opts), 'blockSighting', [$server, 403]);
+    return array_key_exists('ip', $s) ? $s['ip'] : null;
+};
+check('SIL-1726: block report behind a trusted proxy → the visitor', '20.171.207.10',
+    $reportIpOf(['trusted_proxies' => ['10.0.0.0/8']], '10.0.0.2', '20.171.207.10'));
+check('SIL-1726: block report ignores a forged left entry', '198.51.100.66',
+    $reportIpOf(['trusted_proxies' => ['10.0.0.0/8']], '10.0.0.2', '20.171.207.10, 198.51.100.66'));
+check('SIL-1726: block report without option → no address', null, $reportIpOf([], '10.0.0.2', '20.171.207.10'));
+check('SIL-1726: block report, only own proxies → no address', null,
+    $reportIpOf(['trusted_proxies' => ['10.0.0.0/8']], '10.0.0.2', '10.0.0.9'));
+check('SIL-1726: block report with direct_connection → REMOTE_ADDR', '20.171.207.10',
+    $reportIpOf(['direct_connection' => true], '::ffff:20.171.207.10'));
+check('SIL-1726: block report keeps outcome and path', ['deny', '/x'],
+    (function () { $s = priv(new Enforcer('test-key'), 'blockSighting', [['REQUEST_URI' => '/x?q=1'], 403]); return [$s['outcome'], $s['path']]; })());
 
 echo "\n";
 if ($failures > 0) {
